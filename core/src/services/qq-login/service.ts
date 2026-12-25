@@ -216,9 +216,21 @@ async function createLoginTask(options: { province?: string; forceRefresh?: bool
     const current = globalThis._qqLoginTask;
     if (current) {
         if (current.status === 'cleaning') {
-            throw new Error('上一账号正在清理 QQ 会话，请稍候');
-        }
-        if (current.status === 'cleanup_failed') {
+            if (current.cleanupPromise) {
+                console.log('[QQ Login] 检测到上一账号正在清理会话，等待清理完成...');
+                await Promise.race([
+                    current.cleanupPromise.catch(() => {}),
+                    new Promise(resolve => setTimeout(resolve, 15000)),
+                ]);
+            }
+            const afterWait = globalThis._qqLoginTask;
+            if (afterWait === current) {
+                if (afterWait.status === 'cleaning' || afterWait.status === 'cleanup_failed') {
+                    await resetNapcat();
+                }
+                delete globalThis._qqLoginTask;
+            }
+        } else if (current.status === 'cleanup_failed') {
             await resetNapcat();
             delete globalThis._qqLoginTask;
         } else if (
@@ -443,6 +455,12 @@ async function getMiniappCode(taskId: string): Promise<{ code: string; nickname:
     console.log('[QQ Login] 获取授权码成功，登出NapCat会话...');
     task.status = 'cleaning';
     task.cleanupPromise = logout()
+        .then(() => {
+            console.log('[QQ Login] NapCat 会话清理完成');
+            if (globalThis._qqLoginTask === task) {
+                delete globalThis._qqLoginTask;
+            }
+        })
         .catch((error) => {
             task.status = 'cleanup_failed';
             console.error('[QQ Login] 登出失败:', error.message);
