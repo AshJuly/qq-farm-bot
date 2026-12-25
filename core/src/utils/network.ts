@@ -36,10 +36,17 @@ const { TRAFFIC_STATS_LOG_INTERVAL_MS, TRAFFIC_QUIET_REPORT_INTERVAL_MS, createT
 const { createStallProbe } = require('./stall-probe');
 const { readSocketQueues } = require('./tcp-queue');
 const { startAceRuntime, stopAceRuntime, getAceDiagnostics } = require('../services/ace');
+const { createOptionalWsProxyAgent } = require('../services/proxy-provider');
+const { computeAccountPhaseOffsetMs, getHeartbeatJitterBoundsMs, randomJitterMs } = require('../utils/jitter');
 
 // ============ 事件发射器 (用于推送通知) ============
 const networkEvents = new EventEmitter();
 let hosted: import('../session/hosted-network').HostedNetwork | undefined;
+let connectionProxyUrl = '';
+
+function setConnectionProxyUrl(rawUrl?: string): void {
+    connectionProxyUrl = String(rawUrl || '').trim();
+}
 
 // ============ 内部状态 ============
 type ConnectionPhase = 'connecting' | 'login' | 'online';
@@ -1168,7 +1175,14 @@ function startHeartbeat(context: ConnectionContext): void {
             + `在途=${pendingCallbacks.size}, 排队=${requestQueue.length}, ${formatTcpSnapshot(context.socket)}`, { gid: userState.gid });
     }, { preventOverlap: true });
 
-    networkScheduler.setIntervalTask('heartbeat_interval', CONFIG.heartbeatInterval, async () => {
+    const hbBounds = getHeartbeatJitterBoundsMs();
+    const baseHbMs = Math.max(10_000, Number(CONFIG.heartbeatInterval) || 25_000);
+    const initialPhaseMs = computeAccountPhaseOffsetMs(
+        String(process.env.FARM_ACCOUNT_ID || userState.gid || 'default'),
+        Math.min(8000, hbBounds.maxMs),
+    );
+
+    const runHeartbeatTick = async (): Promise<void> => {
         if (!isCurrentConnection(context) || context.phase !== 'online' || !userState.gid) return;
 
         const body = buildHeartbeatBody(userState.gid, context.clientVersion);
@@ -1222,7 +1236,21 @@ function startHeartbeat(context: ConnectionContext): void {
             });
             try { (context.socket as any).terminate(); } catch {}
         }
-    }, { preventOverlap: true });
+    };
+
+    const scheduleNextHeartbeat = (firstBeat: boolean): void => {
+        if (!isCurrentConnection(context) || context.finalized) return;
+        const jitterOffset = randomJitterMs(hbBounds.minMs, hbBounds.maxMs);
+        const delayMs = firstBeat
+            ? Math.max(10_000, baseHbMs + initialPhaseMs + Math.floor(jitterOffset / 2))
+            : Math.max(10_000, baseHbMs - Math.floor(hbBounds.minMs / 2) + jitterOffset);
+        networkScheduler.setTimeoutTask('heartbeat_interval', delayMs, async () => {
+            await runHeartbeatTick();
+            scheduleNextHeartbeat(false);
+        });
+    };
+
+    scheduleNextHeartbeat(true);
 }
 
 interface DisconnectDetails {
@@ -1348,8 +1376,10 @@ function connect(code: string | null, onLoginSuccess?: () => void): void {
         code: authCode,
     }).toString();
     const di = CONFIG.deviceInfo || {};
+    const wsAgent = createOptionalWsProxyAgent(connectionProxyUrl);
     const socket = new WebSocket(url.toString(), {
         handshakeTimeout: 20000,
+        ...(wsAgent ? { agent: wsAgent } : {}),
         headers: {
             'User-Agent': di.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781(0x6700143B) NetType/WIFI MiniProgramEnv/Windows WindowsWechat/WMPF WindowsWechat(0x63090a13)',
             'Origin': 'https://gate-obt.nqf.qq.com',
@@ -1474,7 +1504,7 @@ function invalidateGameScene(reason = '游戏场景状态未知，需要重新�
 }
 
 module.exports = {
-    connect, cleanup, getWs, configureHostedSession,
+    connect, cleanup, getWs, configureHostedSession, setConnectionProxyUrl,
     getSessionSnapshot, getSessionTelemetry,
     activateHostedSession: () => hosted?.activate(),
     detachHostedSession: () => hosted ? hosted.release('detach') : cleanup(),

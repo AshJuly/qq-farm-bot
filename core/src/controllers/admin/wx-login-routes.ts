@@ -9,6 +9,7 @@ export { };
 const { createAuthRequired } = require('./middleware');
 const store = require('../../models/store');
 const { listChannels, getChannel, isChannelAvailable } = require('../../services/wx-login/channels/registry');
+const { resolveRequestGeo } = require('../../services/geo-ip');
 
 const TARGET_APP_ID = 'wx5306c5978fdb76e4';
 const TASK_TTL_MS = 110_000;
@@ -22,11 +23,15 @@ function publicTask(task: Task) {
     const channel = getChannel(task.session.channel);
     return {
         task_id: task.id,
+        qr_session_id: task.session.qrSessionId || task.id,
         app_id: TARGET_APP_ID,
         status: task.status,
         channel: channel.id,
         channel_label: channel.label,
         can_refresh: channel.canRefresh,
+        province: task.session.province || '',
+        proxy_bound: Boolean(task.session.jar?.proxyUrl),
+        proxy_exit_ip: task.session.proxyExitIp || '',
         expires_at: Math.floor((task.createdAt + TASK_TTL_MS) / 1000),
     };
 }
@@ -35,9 +40,10 @@ function findTask(req: Request, res: Response): Task | null {
     if (!task || Date.now() - task.createdAt > TASK_TTL_MS) { if (task) destroy(task); res.status(404).json({ ok: false, error: 'Login task not found or expired' }); return null; }
     return task;
 }
-async function createTask(channelId?: string): Promise<Task> {
-    const { session, qr } = await wxLogin.createQrSession(channelId);
-    const task: Task = { id: crypto.randomBytes(32).toString('hex'), createdAt: Date.now(), status: 'waiting', session, qr };
+async function createTask(channelId?: string, province?: string): Promise<Task> {
+    const qrSessionId = crypto.randomBytes(32).toString('hex');
+    const { session, qr } = await wxLogin.createQrSession(channelId, { qrSessionId, province });
+    const task: Task = { id: qrSessionId, createdAt: Date.now(), status: 'waiting', session, qr };
     tasks.set(task.id, task);
     return task;
 }
@@ -69,7 +75,14 @@ function mountWxLoginRoutes(app: Application, ctx: AdminContext): void {
             return res.status(400).json({ ok: false, error: '该扫码渠道已停用，请改用腾讯手游助手或雷电模拟器' });
         }
         try {
-            const task = await createTask(typeof requested === 'string' ? requested : undefined);
+            // 防二维码污染：若前端传入旧 task_id（点击刷新二维码），先彻底销毁旧会话与旧代理租约。
+            const previousTaskId = String(req.body?.previous_task_id || req.body?.replace_task_id || '').trim();
+            if (previousTaskId) {
+                const prev = tasks.get(previousTaskId);
+                if (prev) destroy(prev);
+            }
+            const geo = await resolveRequestGeo(req, typeof req.body?.province === 'string' ? req.body.province : undefined);
+            const task = await createTask(typeof requested === 'string' ? requested : undefined, geo.province);
             res.json({ ok: true, data: { ...publicTask(task), qr_url: `/api/wx-login/tasks/${task.id}/qr` } });
         } catch (error: any) {
             res.status(502).json({ ok: false, error: error.message });

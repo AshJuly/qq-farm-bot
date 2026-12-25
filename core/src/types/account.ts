@@ -56,6 +56,16 @@ export interface Account {
    *   - 账号身份变化时解除收获关联（换了账号 = 换了人）。
    */
   gid?: string;
+  /** 多用户归属标识：与 upload_token 绑定，防止不同用户之间 GID 串号覆盖。 */
+  ownerUserId?: string;
+  /** 无法自动恢复的断连/顶号后标记为 true，引导用户重新扫码或本地推码。 */
+  needsRelogin?: boolean;
+  /** 最近一次不可恢复断连的原因摘要。 */
+  lastDisconnectReason?: string;
+  /** 最近一次接码时透传的客户端版本号（用于协议版本对齐）。 */
+  lastClientVersion?: string;
+  /** 可选单账号挂机代理 URL（默认空=直连上海服务器本地网络）。 */
+  wsProxyUrl?: string;
 }
 
 export interface AccountsData {

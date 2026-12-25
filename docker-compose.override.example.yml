@@ -1,0 +1,74 @@
+# 生产部署覆盖模板：管理后台仅绑定内网 IP + Cloudflare Tunnel 仅暴露接码接口 + NapCat 独立 Tailscale 家宽出口
+# 复制为 docker-compose.override.yml 并替换占位符后使用（切勿将真实密钥/内网 IP 提交到公开仓库）
+services:
+  qq-farm-bot-muyue:
+    ports: !override
+      - "${ADMIN_BIND_IP:-127.0.0.1}:3007:3007"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3007/api/game-version"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # 可选：为 qq-farm-napcat 单独挂载 Tailscale Exit Node 出口（严格流量隔离，游戏 WS 仍走机房直连）
+  napcat-exit:
+    profiles: ["napcat"]
+    image: tailscale/tailscale:latest
+    container_name: qq-farm-napcat-exit
+    hostname: ${NAPCAT_DEVICE_NAME:-DESKTOP-FARM}
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - TS_AUTHKEY=${TS_NAPCAT_AUTHKEY}
+      - TS_HOSTNAME=qq-farm-napcat-exit
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_USERSPACE=false
+      - TS_EXTRA_ARGS=--exit-node=${TAILSCALE_EXIT_NODE_IP} --exit-node-allow-lan-access=true --accept-dns=false
+    volumes:
+      - ../data/tailscale-napcat:/var/lib/tailscale
+    ports:
+      - "127.0.0.1:6099:6099"
+    networks:
+      default:
+        aliases:
+          - napcat
+    healthcheck:
+      test: ["CMD", "tailscale", "status", "--peers=false"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  napcat:
+    hostname: !reset null
+    ports: !reset []
+    network_mode: "service:napcat-exit"
+    depends_on:
+      napcat-exit:
+        condition: service_healthy
+
+  # 可选：Cloudflare Tunnel 公网 HTTPS 入口（在 CF Zero Trust 仅放行 /api/farm/code/submit 和 /api/farm/capture-script/*）
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: qq-farm-cloudflared
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --protocol http2 run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      qq-farm-bot-muyue:
+        condition: service_healthy
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

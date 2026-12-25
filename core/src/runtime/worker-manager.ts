@@ -1,6 +1,11 @@
 export {};
 const { createScheduler } = require('../services/scheduler');
 const { setAccountRuntimeState } = require('../services/account-runtime-state');
+const {
+    classifyDisconnectEvent,
+    buildReloginGuidance,
+    dispatchReloginRequired,
+} = require('../services/relogin-webhook');
 
 const { BackendChildTracker } = require('@qq-farm-bot/session-contract');
 const { accountSessionKey, findAccountSession, listHostedSessions, stopHostedAccount } = require('../session/ipc');
@@ -96,6 +101,51 @@ function createWorkerManager(options: WorkerManagerOptions) {
     // 每个账号记一次「用哪个 Code 试过重启、什么时候试的」。这里必须放在 manager 而不是 worker 上：
     // 重启会把 workers[accountId] 整个换成新对象，挂在 worker 上的标记跟着就没了。
     const codeRetryStates = new Map<string, { code: string; at: number }>();
+    const handshakeWaiters = new Map<string, {
+        sessionEpoch: string;
+        resolve: (result: any) => void;
+        timer: ReturnType<typeof setTimeout>;
+    }>();
+
+    function settleHandshakeWaiter(accountId: string, sessionEpoch: string | undefined, result: any): void {
+        const key = String(accountId || '');
+        const waiter = handshakeWaiters.get(key);
+        if (!waiter) return;
+        if (sessionEpoch && waiter.sessionEpoch !== sessionEpoch) return;
+        handshakeWaiters.delete(key);
+        clearTimeout(waiter.timer);
+        waiter.resolve(result);
+    }
+
+    function markAccountNeedsRelogin(accountId: string, worker: any, params: { source: string; code?: number; reason: string }): void {
+        const category = classifyDisconnectEvent({
+            intentional: Boolean(worker?.stopping),
+            source: params.source,
+            code: params.code,
+            reason: params.reason,
+        });
+        if (category === 'normal_close') return;
+        try {
+            addOrUpdateAccount({
+                id: String(accountId),
+                needsRelogin: true,
+                lastDisconnectReason: `${category}:${params.reason}`,
+            });
+        } catch {}
+        const ref = worker?.accountRef || {};
+        void dispatchReloginRequired({
+            accountId: String(accountId),
+            accountName: String(worker?.name || ref.name || accountId),
+            ownerUserId: ref.ownerUserId ? String(ref.ownerUserId) : undefined,
+            gid: String(worker?.gameGid || ref.gid || '') || undefined,
+            platform: String(ref.platform || 'qq'),
+            category,
+            reason: params.reason,
+            disconnectCode: Number(params.code) || 0,
+            timestamp: Date.now(),
+            guidance: buildReloginGuidance(category),
+        });
+    }
 
     /**
      * 能不能拿原 Code 再试一次。只认「会话已经建立起来、之后被外侧拆掉」这一类掉线：
@@ -159,7 +209,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
         return createForkWorker(account);
     }
 
-    function startWorker(account: any, sessionId?: string): boolean {
+    function startWorker(account: any, sessionId?: string, startOptions: { clientVersionOverride?: string } = {}): boolean {
         if (shuttingDown) return false;
         if (!account || !account.id) return false;
         if (workers[account.id]) return false;
@@ -207,6 +257,7 @@ function createWorkerManager(options: WorkerManagerOptions) {
         setAccountRuntimeState(account.id, 'logging_in');
 
         const initialConfigSnapshot = buildConfigSnapshotForAccount(account.id);
+        const clientVersionOverride = String(startOptions.clientVersionOverride || account.lastClientVersion || '').trim();
         child.send({
             type: 'start',
             sessionEpoch: workers[account.id].sessionEpoch,
@@ -214,6 +265,8 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 code: sessionId ? undefined : account.code,
                 accountId: String(account.id), accountKey: accountSessionKey(account), sessionId,
                 platform: account.platform,
+                clientVersionOverride: clientVersionOverride || undefined,
+                wsProxyUrl: String(account.wsProxyUrl || '').trim() || undefined,
                 systemTimeZone: initialConfigSnapshot.systemTimeZone,
                 systemServerUrl: initialConfigSnapshot.systemServerUrl,
                 systemClientVersion: initialConfigSnapshot.systemClientVersion,
@@ -259,6 +312,12 @@ function createWorkerManager(options: WorkerManagerOptions) {
             // 若这里无条件写 stopped，会把晚到的 relogin_waiting / offline 覆盖掉。
             // logging_in / running / stopping 之外的状态（等待重登、已掉线）保持原样。
             setAccountRuntimeState(account.id, 'stopped', { onlyFrom: ['logging_in', 'running', 'stopping'] });
+            settleHandshakeWaiter(String(account.id), current.sessionEpoch, {
+                ok: false,
+                code: 'handshake_failed',
+                wsErrorCode: Number(current.wsError?.code) || 0,
+                error: current.wsError?.message || `账号进程在握手完成前退出 (code=${code})`,
+            });
             if (current && current.process === child) {
                 delete workers[account.id];
             }
@@ -442,6 +501,21 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 worker.disconnectedSince = 0;
                 worker.autoDeleteTriggered = false;
                 worker.wsError = null;
+                if (worker.accountRef && worker.accountRef.needsRelogin) {
+                    worker.accountRef.needsRelogin = false;
+                    try { addOrUpdateAccount({ id: accountId, needsRelogin: false, lastDisconnectReason: '' }); } catch {}
+                }
+                if (liveGid) {
+                    settleHandshakeWaiter(accountId, worker.sessionEpoch, {
+                        ok: true,
+                        accountId: String(accountId),
+                        sessionEpoch: worker.sessionEpoch,
+                        gid: liveGid,
+                        nickname: String(profile.name || worker.nick || ''),
+                        level: Number(profile.level) || 0,
+                        avatar: String(profile.avatarUrl || profile.avatar_url || worker.avatar || ''),
+                    });
+                }
             } else if (!worker.stopping) {
                 const now = Date.now();
                 if (!worker.disconnectedSince) worker.disconnectedSince = now;
@@ -500,6 +574,14 @@ function createWorkerManager(options: WorkerManagerOptions) {
             const code = Number(msg.code) || 0;
             const message = msg.message || '';
             worker.wsError = { code, message, at: Date.now() };
+            if (code === 400 || code === 401 || code === 403) {
+                settleHandshakeWaiter(accountId, worker.sessionEpoch, {
+                    ok: false,
+                    code: 'code_invalid',
+                    wsErrorCode: code,
+                    error: message || `网关拒绝连接 (HTTP ${code})`,
+                });
+            }
             if (code === 400) {
                 addAccountLog(
                     'ws_400',
@@ -522,6 +604,13 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 offlineMs: 0,
             });
             addAccountLog('kickout_stop', `账号 ${worker.name} 被踢下线，已自动停止`, accountId, worker.name, { reason, reasonCode, diagnostics });
+            settleHandshakeWaiter(accountId, worker.sessionEpoch, {
+                ok: false,
+                code: 'handshake_failed',
+                wsErrorCode: reasonCode,
+                error: `账号被顶号踢下线: ${reason}`,
+            });
+            markAccountNeedsRelogin(accountId, worker, { source: 'kickout', code: reasonCode, reason });
             stopWorker(accountId);
             notifyOffline(accountId, worker.name, `kickout:${reason}`);
         } else if (msg.type === 'account_disconnected') {
@@ -589,6 +678,13 @@ function createWorkerManager(options: WorkerManagerOptions) {
                 worker.name,
                 { source, disconnectCode: code, reason, phase, connectionId: Number(msg.connectionId) || 0, diagnostics: msg.diagnostics || null },
             );
+            settleHandshakeWaiter(accountId, worker.sessionEpoch, {
+                ok: false,
+                code: (code === 400 || code === 401 || code === 403 || Number(worker.wsError?.code) === 400) ? 'code_invalid' : 'handshake_failed',
+                wsErrorCode: Number(worker.wsError?.code) || code,
+                error: worker.wsError?.message || reason || '连接已断开',
+            });
+            markAccountNeedsRelogin(accountId, worker, { source, code: Number(worker.wsError?.code) || code, reason });
             stopWorker(accountId);
             notifyOffline(accountId, worker.name, `disconnect:${source}:${phase}:${code}`);
         } else if (msg.type === 'api_response') {
@@ -700,10 +796,60 @@ function createWorkerManager(options: WorkerManagerOptions) {
         });
     }
 
+    async function connectAccountAndWaitHandshake(
+        account: any,
+        opts: { clientVersion?: string; timeoutMs?: number } = {},
+    ): Promise<any> {
+        if (!account || !account.id) {
+            return { ok: false, code: 'handshake_failed', error: '无效账号对象' };
+        }
+        const accountId = String(account.id);
+        const timeoutMs = Math.max(5000, Math.min(60000, Number(opts.clientVersion ? opts.timeoutMs : opts.timeoutMs) || 25000));
+
+        // 禁止慢队列排队：立刻作废旧等待并强制停掉旧会话，马上用新 code 发起握手。
+        managerScheduler.clear(`code_retry_${accountId}`);
+        settleHandshakeWaiter(accountId, undefined, {
+            ok: false,
+            code: 'handshake_failed',
+            error: '已被新的接码请求替换',
+        });
+
+        if (workers[accountId] || managed) {
+            await stopAccountWorker(account).catch(() => {});
+            // 若非托管模式，确保旧 worker 已清理
+            if (workers[accountId]) {
+                try { await endWorker(workers[accountId], 'stop'); } catch {}
+                delete workers[accountId];
+            }
+        }
+
+        const started = startWorker(account, undefined, { clientVersionOverride: opts.clientVersion });
+        const worker = workers[accountId];
+        if (!started || !worker) {
+            return { ok: false, code: 'handshake_failed', error: '拉起账号握手进程失败' };
+        }
+
+        const sessionEpoch = String(worker.sessionEpoch || '');
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                if (handshakeWaiters.get(accountId)?.sessionEpoch === sessionEpoch) {
+                    handshakeWaiters.delete(accountId);
+                    resolve({
+                        ok: false,
+                        code: 'handshake_timeout',
+                        error: `连接游戏网关握手超时 (${Math.round(timeoutMs / 1000)}s)`,
+                    });
+                }
+            }, timeoutMs);
+            handshakeWaiters.set(accountId, { sessionEpoch, resolve, timer });
+        });
+    }
+
     return {
         startWorker,
         stopWorker,
         restartWorker,
+        connectAccountAndWaitHandshake,
         callWorkerApi, startAccountWorker, stopAccountWorker, detachAllWorkers,
     };
 }

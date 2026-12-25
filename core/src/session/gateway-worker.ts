@@ -26,10 +26,17 @@ network.networkEvents.on('kickout', (data: any) => {
 });
 
 async function open(config: any) {
+    const isWx = String(config.platform || '').toLowerCase() === 'wx';
+    const overrideVer = String(config.clientVersionOverride || '').trim();
     updateRuntimeConfig({
         platform: config.platform, serverUrl: config.systemServerUrl, timeZone: config.systemTimeZone,
-        clientVersion: config.systemClientVersion, wxClientVersion: config.systemWxClientVersion, deviceInfo: config.systemDeviceInfo,
+        clientVersion: (!isWx && overrideVer) ? overrideVer : config.systemClientVersion,
+        wxClientVersion: (isWx && overrideVer) ? overrideVer : config.systemWxClientVersion,
+        deviceInfo: config.systemDeviceInfo,
     });
+    if (typeof network.setConnectionProxyUrl === 'function') {
+        network.setConnectionProxyUrl(config.wsProxyUrl || '');
+    }
     await loadProto();
     await new Promise<void>((resolve, reject) => {
         const onDisconnect = (data: any) => reject(new Error(data.reason || '游戏连接已断开'));

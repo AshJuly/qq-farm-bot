@@ -13,6 +13,7 @@ import {
 } from './channels/credentials';
 import { getNativeWxLoginCode } from './native-protocol';
 import { seedDeviceCookies } from './channels/device-identity';
+const { sessionProxyManager } = require('../proxy-provider');
 
 const QR_IMAGE_BASE = 'https://open.weixin.qq.com/connect/qrcode/';
 /** 官方扫码 HAR 使用 lp.open.weixin.qq.com；long.* 的旧轮询域名在部分网络下不可达。 */
@@ -58,6 +59,10 @@ export interface WxLoginSession {
     loginType?: string;
     hostAppId?: string;
     providerData?: Record<string, any>;
+    /** 会话级同省代理标识（用于拉码→轮询→换票全过程复用同一代理 IP）。 */
+    qrSessionId?: string;
+    province?: string;
+    proxyExitIp?: string;
 }
 
 const STAGE_LABELS: Record<string, string> = {
@@ -143,32 +148,60 @@ function toOAuthTokenSet(openid: string, accessToken: string, refreshToken: stri
 }
 
 export class WxLoginService {
-    /** 按渠道创建二维码会话；不传渠道时用注册表默认项（腾讯手游助手）。 */
-    async createQrSession(channelId?: ChannelId | string): Promise<{ session: WxLoginSession; qr: Buffer }> {
+    /** 按渠道创建二维码会话；支持传入目标省份，为当前 qr_session_id 绑定固定同省动态代理。 */
+    async createQrSession(
+        channelId?: ChannelId | string,
+        opts: { qrSessionId?: string; province?: string } = {},
+    ): Promise<{ session: WxLoginSession; qr: Buffer }> {
         const channel = getChannel(channelId);
         if (!isChannelAvailable(channel.id)) {
             throw new Error(`${channel.label}扫码渠道已停用，请改用腾讯手游助手或雷电模拟器`);
         }
+        const qrSessionId = String(opts.qrSessionId || crypto.randomBytes(16).toString('hex')).trim();
+        const province = String(opts.province || '').trim();
         const jar = new CookieJar();
-        // 渠道可能需要先做异步激活（应用宝 guid 注册），再生成 OAuth 地址。
-        const spec = await channel.buildOAuth();
-        // 官方客户端的 qq.com 设备身份 Cookie：二维码页、轮询与 OAuth 回调全程携带，
-        // 缺这套 Cookie 时 pcyyb_oauth / syzs_oauth 会判 -107 RC_NO_AUTH_ERR。
-        if (spec.cookies) seedDeviceCookies(jar, spec.cookies);
-        const page = await httpRequest(spec.url, jar, { headers: spec.headers });
-        if (page.status < 200 || page.status >= 300) {
-            throw new Error(`Unable to create WeChat QR session (HTTP ${page.status})`);
+        let proxyExitIp = '';
+        if (province) {
+            const proxyEntry = await sessionProxyManager.acquireForSession(qrSessionId, province, 180_000);
+            if (proxyEntry) {
+                jar.proxyAgent = proxyEntry.agent;
+                jar.proxyUrl = proxyEntry.lease.proxyUrl;
+                proxyExitIp = proxyEntry.lease.exitIp || '';
+            }
         }
-        const uuid = /\/connect\/qrcode\/([^"'>\s]+)/.exec(page.body.toString('utf8'))?.[1];
-        if (!uuid) throw new Error('Unable to parse the WeChat QR session');
-        const qr = await httpRequest(`${QR_IMAGE_BASE}${encodeURIComponent(uuid)}`, jar, { headers: spec.headers });
-        if (qr.status < 200 || qr.status >= 300) {
-            throw new Error(`Unable to download WeChat QR image (HTTP ${qr.status})`);
+        try {
+            // 渠道可能需要先做异步激活（应用宝 guid 注册），再生成 OAuth 地址。
+            const spec = await channel.buildOAuth();
+            // 官方客户端的 qq.com 设备身份 Cookie：二维码页、轮询与 OAuth 回调全程携带，
+            // 缺这套 Cookie 时 pcyyb_oauth / syzs_oauth 会判 -107 RC_NO_AUTH_ERR。
+            if (spec.cookies) seedDeviceCookies(jar, spec.cookies);
+            const page = await httpRequest(spec.url, jar, { headers: spec.headers });
+            if (page.status < 200 || page.status >= 300) {
+                throw new Error(`Unable to create WeChat QR session (HTTP ${page.status})`);
+            }
+            const uuid = /\/connect\/qrcode\/([^"'>\s]+)/.exec(page.body.toString('utf8'))?.[1];
+            if (!uuid) throw new Error('Unable to parse the WeChat QR session');
+            const qr = await httpRequest(`${QR_IMAGE_BASE}${encodeURIComponent(uuid)}`, jar, { headers: spec.headers });
+            if (qr.status < 200 || qr.status >= 300) {
+                throw new Error(`Unable to download WeChat QR image (HTTP ${qr.status})`);
+            }
+            return {
+                session: {
+                    channel: channel.id,
+                    state: spec.state,
+                    jar,
+                    uuid,
+                    requestHeaders: spec.headers,
+                    qrSessionId,
+                    province: province || undefined,
+                    proxyExitIp: proxyExitIp || undefined,
+                },
+                qr: qr.body,
+            };
+        } catch (error) {
+            void sessionProxyManager.releaseSession(qrSessionId);
+            throw error;
         }
-        return {
-            session: { channel: channel.id, state: spec.state, jar, uuid, requestHeaders: spec.headers },
-            qr: qr.body,
-        };
     }
 
     async poll(session: WxLoginSession): Promise<ScanStatus> {
@@ -401,7 +434,14 @@ export class WxLoginService {
     }
 
     destroy(session: WxLoginSession): void {
-        session.jar?.clear();
+        if (session.qrSessionId) {
+            void sessionProxyManager.releaseSession(session.qrSessionId);
+        }
+        if (session.jar) {
+            session.jar.proxyAgent = undefined;
+            session.jar.proxyUrl = undefined;
+            session.jar.clear();
+        }
         session.oauthCode = undefined;
         session.openid = undefined;
         session.nickname = undefined;

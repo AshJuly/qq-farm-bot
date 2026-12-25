@@ -20,6 +20,7 @@ const ranchAutomation = require('../services/ranch/automation');
 const illustratedAutomation = require('../services/illustrated-automation');
 const { isRanchMarketEnabled, RANCH_MARKET_SWITCH_BY_CURRENCY } = require('../config/ranch-automation');
 const { createScheduler, getSchedulerRegistrySnapshot } = require('../services/scheduler');
+const { computeAccountPhaseOffsetMs, randomJitterMs } = require('../utils/jitter');
 const { checkDailyShareStatus, getShareDailyState } = require('../services/share');
 const { refreshActivityWindows } = require('../services/activity-windows');
 const { createSolarCalendarAutomation, isSolarCalendarAutomationEnabled, SOLAR_CALENDAR_CHECK_INTERVAL_MS } = require('../services/solar-calendar-auto');
@@ -383,9 +384,13 @@ function resetUnifiedSchedule(): void {
         workerConfig.friendCheckIntervalMin || 12000,
         workerConfig.friendCheckIntervalMax || 15000
     );
+    // 多账号启动错峰 + 随机抖动（默认 3~30s），防止上海单机在同一秒并发打网关。
+    const accountPhaseMs = computeAccountPhaseOffsetMs(String(process.env.FARM_ACCOUNT_ID || 'default'));
+    const farmJitterMs = randomJitterMs();
+    const friendJitterMs = randomJitterMs();
     const now = Date.now();
-    nextFarmRunAt = now + farmMs;
-    nextFriendRunAt = now + friendMs;
+    nextFarmRunAt = now + farmMs + Math.floor(accountPhaseMs * 0.5) + farmJitterMs;
+    nextFriendRunAt = now + friendMs + accountPhaseMs + friendJitterMs;
     businessBackoffMs.farm = 0;
     businessBackoffMs.friend = 0;
 }
@@ -460,7 +465,7 @@ async function runFarmTick(auto: any): Promise<void> {
     } catch {
         // ignore
     } finally {
-        nextFarmRunAt = Date.now() + farmMs;
+        nextFarmRunAt = Date.now() + farmMs + randomJitterMs();
         farmTaskRunning = false;
         initialFarmCheckDone = true;
     }
@@ -496,7 +501,7 @@ async function runFriendTick(auto: any): Promise<void> {
         log('系统', `好友统一任务执行失败: ${e.message}`, { module: 'system', event: '好友统一任务', result: 'error' });
     } finally {
         if (generation === runtimeGeneration) {
-            nextFriendRunAt = Date.now() + friendMs;
+            nextFriendRunAt = Date.now() + friendMs + randomJitterMs();
             friendTaskRunning = false;
             initialFriendCheckDone = true;
             scheduleUnifiedNextTick();
@@ -954,13 +959,21 @@ async function startBot(config: any): Promise<void> {
     shutdownStarted = false;
     runtimeGeneration += 1;
 
-    const { code, platform, systemTimeZone, systemServerUrl, systemClientVersion, systemWxClientVersion, systemDeviceInfo } = config;
+    const { code, platform, clientVersionOverride, wsProxyUrl, systemTimeZone, systemServerUrl, systemClientVersion, systemWxClientVersion, systemDeviceInfo } = config;
+    const isWxPlatform = String(platform || '').toLowerCase() === 'wx';
+    const overrideVer = String(clientVersionOverride || '').trim();
 
     if (systemTimeZone !== undefined) updateRuntimeConfig({ timeZone: systemTimeZone });
     if (systemServerUrl !== undefined) updateRuntimeConfig({ serverUrl: String(systemServerUrl || '') });
     if (systemDeviceInfo) updateRuntimeConfig({ deviceInfo: systemDeviceInfo });
-    if (systemWxClientVersion !== undefined) updateRuntimeConfig({ wxClientVersion: String(systemWxClientVersion || '') });
-    if (systemClientVersion !== undefined) updateRuntimeConfig({ clientVersion: String(systemClientVersion || '') });
+    if (isWxPlatform && overrideVer) updateRuntimeConfig({ wxClientVersion: overrideVer });
+    else if (systemWxClientVersion !== undefined) updateRuntimeConfig({ wxClientVersion: String(systemWxClientVersion || '') });
+    if (!isWxPlatform && overrideVer) updateRuntimeConfig({ clientVersion: overrideVer });
+    else if (systemClientVersion !== undefined) updateRuntimeConfig({ clientVersion: String(systemClientVersion || '') });
+    const netMod = require('../utils/network');
+    if (typeof netMod.setConnectionProxyUrl === 'function') {
+        netMod.setConnectionProxyUrl(wsProxyUrl || '');
+    }
     CONFIG.platform = platform || 'qq';
     // 注意：间隔配置由 applyIntervalsToRuntime 统一处理，不要在这里覆盖
 
@@ -1462,6 +1475,9 @@ async function handleApiCall(msg: any): Promise<void> {
                 }
                 case 'doFarmOp':
                     result = await runFarmOperation(args[0], args[1], args[2] === true); // opType, optional targetLandId
+                    break;
+                case 'plantReservedSeed':
+                    result = await require('../services/farm').plantReservedSeed(args[0], args[1]);
                     break;
                 case 'fertilizeOwnLand':
                     result = await fertilizeOwnLand(args[0], args[1]);

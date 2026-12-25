@@ -6,6 +6,7 @@ const { createScheduler } = require('./scheduler');
 const { types } = require('../utils/proto');
 const cryptoWasm = require('../utils/crypto-wasm');
 const { log, logWarn } = require('../utils/utils');
+const { computeAccountPhaseOffsetMs, getHeartbeatJitterBoundsMs, randomJitterMs } = require('../utils/jitter');
 
 const aceScheduler = createScheduler('ace');
 let requestRunning = false;
@@ -95,9 +96,20 @@ function startAceRuntime(sender: (service: string, method: string, body: Buffer,
     roundtripLogged = false;
     lastSpeedCheckAt = Date.now();
 
-    aceScheduler.setIntervalTask('anti_data', 5000, sendAntiData, { preventOverlap: true });
-    aceScheduler.setIntervalTask('process_received_data', 5000, () => runTsdkTask('process_received_data', () => cryptoWasm.processReceivedData()));
-    aceScheduler.setIntervalTask('heartbeat_tick', 25000, () => runTsdkTask('heartbeat_tick', () => cryptoWasm.heartbeatTick()));
+    const hbBounds = getHeartbeatJitterBoundsMs();
+    const acePhaseMs = computeAccountPhaseOffsetMs(String(process.env.FARM_ACCOUNT_ID || 'default'), 5000);
+    const scheduleAceHeartbeat = (): void => {
+        const currentGen = generation;
+        const delayMs = 25000 + randomJitterMs(hbBounds.minMs, hbBounds.maxMs);
+        aceScheduler.setTimeoutTask('heartbeat_tick', delayMs, () => {
+            if (generation !== currentGen) return;
+            runTsdkTask('heartbeat_tick', () => cryptoWasm.heartbeatTick());
+            scheduleAceHeartbeat();
+        });
+    };
+    aceScheduler.setIntervalTask('anti_data', 5000, sendAntiData, { preventOverlap: true, phaseMs: acePhaseMs });
+    aceScheduler.setIntervalTask('process_received_data', 5000, () => runTsdkTask('process_received_data', () => cryptoWasm.processReceivedData()), { phaseMs: acePhaseMs });
+    scheduleAceHeartbeat();
     aceScheduler.setIntervalTask('speed_check', 30000, () => {
         const now = Date.now();
         runTsdkTask('speed_check', () => cryptoWasm.detectSpeedHack(now - lastSpeedCheckAt));

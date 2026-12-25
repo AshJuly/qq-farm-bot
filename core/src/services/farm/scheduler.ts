@@ -8,6 +8,7 @@ const { getPlantById, getItemById } = require('../../config/gameConfig');
 const { isAutomationOn, getAutomation, getFertilizerBuyOrganicCount, getFertilizerBuyOrganicThresholdHours, getFertilizerBuyNormalCount, getFertilizerBuyNormalThresholdHours, getFertilizerBuyCheckIntervalMinutes } = require('../../models/store');
 const { getUserState, networkEvents } = require('../../utils/network');
 const { toNum, toTimeSec, serverTimeToLocalMs, log, logWarn, randomDelay } = require('../../utils/utils');
+const { applyJitterMs } = require('../../utils/jitter');
 const { runWithRequestClass } = require('../../utils/request-context');
 const { createScheduler } = require('../scheduler');
 const { runExclusiveAutomationTask } = require('../automation-lock');
@@ -444,8 +445,8 @@ async function runFarmOperation(
     let postHarvest: any = null;
     if (!automatic && (opType === 'all' || opType === 'harvest')) await harvestFromRead();
 
-    // 执行种植
-    if (opType === 'all' || opType === 'plant') {
+    // 执行种植（群挂机补丁：自动巡田受 automation.plant 控制，默认关；手动种植不受影响）
+    if ((opType === 'all' || opType === 'plant') && (!automatic || isAutomationOn('plant'))) {
         const allEmptyLands: number[] = [...new Set(status.empty)] as number[];
         let allDeadLands: number[] = [...new Set(status.dead)] as number[];
 
@@ -613,7 +614,8 @@ async function runFarmOperation(
 function scheduleNextFarmCheck(delayMs: number = CONFIG.farmCheckInterval): void {
     if (externalSchedulerMode) return;
     if (!farmLoopRunning) return;
-    farmScheduler.setTimeoutTask('farm_check_loop', Math.max(0, delayMs), async () => {
+    const jitteredDelayMs = applyJitterMs(delayMs, { floorMs: 1000 });
+    farmScheduler.setTimeoutTask('farm_check_loop', jitteredDelayMs, async () => {
         if (!farmLoopRunning) return;
         await runExclusiveAutomationTask('farm_check_loop', checkFarm);
         if (!farmLoopRunning) return;

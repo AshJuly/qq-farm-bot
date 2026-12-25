@@ -98,6 +98,15 @@ function normalizeAccount(raw: any): Account {
     if (sessionGeneration) account.sessionGeneration = sessionGeneration;
     const gid = String(source.gid || '').trim();
     if (gid) account.gid = gid;
+    const ownerUserId = String(source.ownerUserId || '').trim();
+    if (ownerUserId) account.ownerUserId = ownerUserId;
+    if (source.needsRelogin === true) account.needsRelogin = true;
+    const lastDisconnectReason = String(source.lastDisconnectReason || '').trim();
+    if (lastDisconnectReason) account.lastDisconnectReason = lastDisconnectReason;
+    const lastClientVersion = String(source.lastClientVersion || '').trim();
+    if (lastClientVersion) account.lastClientVersion = lastClientVersion;
+    const wsProxyUrl = String(source.wsProxyUrl || '').trim();
+    if (wsProxyUrl) account.wsProxyUrl = wsProxyUrl;
     return account;
 }
 
@@ -113,6 +122,7 @@ function addOrUpdateAccount(acc: Partial<Account> & { avatarUrl?: string; openid
         'expires_in', 'expires_at', 'wxCredentialRefreshedAt', 'wxCredentialLastAttemptAt', 'wxCredentialRefreshError',
         'wxCredentialNeedsRescan',
         'sessionGeneration', 'gid',
+        'ownerUserId', 'needsRelogin', 'lastDisconnectReason', 'lastClientVersion', 'wsProxyUrl',
     ]) {
         if (source[key] !== undefined) cleanAccount[key] = source[key];
     }
@@ -158,6 +168,16 @@ function addOrUpdateAccount(acc: Partial<Account> & { avatarUrl?: string; openid
             if (credentialRotated && (acc as any).wxCredentialNeedsRescan === undefined) {
                 delete next.wxCredentialNeedsRescan;
             }
+            if (credentialRotated && (acc as any).needsRelogin === undefined) {
+                delete next.needsRelogin;
+                delete next.lastDisconnectReason;
+            }
+            if ((acc as any).needsRelogin === false) {
+                delete next.needsRelogin;
+            }
+            if ((acc as any).lastDisconnectReason === '') {
+                delete next.lastDisconnectReason;
+            }
             data.accounts[idx] = next;
             touchedAccountId = String(next.id || '');
         }
@@ -182,6 +202,11 @@ function addOrUpdateAccount(acc: Partial<Account> & { avatarUrl?: string; openid
             ...(acc.expires_at ? { expires_at: Number(acc.expires_at) } : {}),
             ...(acc.wxCredentialRefreshedAt ? { wxCredentialRefreshedAt: Number(acc.wxCredentialRefreshedAt) } : {}),
             ...(acc.wxCredentialLastAttemptAt ? { wxCredentialLastAttemptAt: Number(acc.wxCredentialLastAttemptAt) } : {}),
+            ...(acc.ownerUserId ? { ownerUserId: String(acc.ownerUserId) } : {}),
+            ...(acc.needsRelogin === true ? { needsRelogin: true } : {}),
+            ...(acc.lastDisconnectReason ? { lastDisconnectReason: String(acc.lastDisconnectReason) } : {}),
+            ...(acc.lastClientVersion ? { lastClientVersion: String(acc.lastClientVersion) } : {}),
+            ...(acc.wsProxyUrl ? { wsProxyUrl: String(acc.wsProxyUrl) } : {}),
             createdAt: Date.now(),
             updatedAt: Date.now(),
         });

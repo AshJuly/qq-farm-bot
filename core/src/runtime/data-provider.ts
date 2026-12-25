@@ -22,6 +22,7 @@ interface DataProviderOptions {
     startWorker: (account: any) => boolean | Promise<boolean>;
     stopWorker: (account: any) => void | Promise<void>;
     restartWorker: (account: any) => void | Promise<void>;
+    connectAccountAndWaitHandshake?: (account: any, opts?: { clientVersion?: string; timeoutMs?: number }) => Promise<any>;
     /**
      * 撤销账号「掉线后等待重登」的定时器，由 runtime-engine 注入
      * （`wx-keepalive.cancelPendingRelogin`）。用注入而不是在这里 require，
@@ -50,6 +51,7 @@ function createDataProvider(options: DataProviderOptions) {
         startWorker,
         stopWorker,
         restartWorker,
+        connectAccountAndWaitHandshake,
         cancelPendingRelogin,
     } = options;
 
@@ -440,6 +442,9 @@ function createDataProvider(options: DataProviderOptions) {
         doFarmOp: (accountRef: string, opType: string, targetLandId: unknown = null) => (
             callWorkerApi(resolveAccountRefId(accountRef), 'doFarmOp', opType, targetLandId, true)
         ),
+        plantReservedSeed: (accountRef: string, seedId: unknown, count: unknown) => (
+            callWorkerApi(resolveAccountRefId(accountRef), 'plantReservedSeed', seedId, count)
+        ),
         fertilizeOwnLand: (accountRef: string, landId: unknown, fertilizerType: unknown) => (
             callWorkerApi(resolveAccountRefId(accountRef), 'fertilizeOwnLand', landId, fertilizerType)
         ),
@@ -644,6 +649,24 @@ function createDataProvider(options: DataProviderOptions) {
                 }
             }
             return true;
+        },
+
+        addOrUpdateAccount: (acc: any) => store.addOrUpdateAccount(acc),
+
+        deleteAccount: (accountRef: string) => {
+            const accountId = resolveAccountRefId(accountRef) || String(accountRef || '');
+            return store.deleteAccount(accountId);
+        },
+
+        connectAccountAndWaitHandshake: async (accountRef: string, opts: { clientVersion?: string; timeoutMs?: number } = {}) => {
+            const accountId = resolveAccountRefId(accountRef);
+            const acc = findAccountByAnyRef(accountId || accountRef);
+            if (!acc) return { ok: false, code: 'handshake_failed', error: '目标账号不存在' };
+            cancelPendingReloginSafe(String(acc.id || accountId || ''));
+            if (typeof connectAccountAndWaitHandshake !== 'function') {
+                return { ok: false, code: 'handshake_failed', error: '当前运行态不支持即时握手等待' };
+            }
+            return connectAccountAndWaitHandshake(acc, opts);
         },
 
         restartAccount: async (accountRef: string) => {

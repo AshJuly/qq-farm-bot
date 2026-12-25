@@ -101,7 +101,7 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         try { qqBotPush.sendOfflineNotification(payload); } catch {}
     }
 
-    const { startWorker, stopWorker, restartWorker, callWorkerApi, startAccountWorker, stopAccountWorker, detachAllWorkers } = createWorkerManager({
+    const { startWorker, stopWorker, restartWorker, connectAccountAndWaitHandshake, callWorkerApi, startAccountWorker, stopAccountWorker, detachAllWorkers } = createWorkerManager({
         fork,
         WorkerThread: Worker,
         runtimeMode,
@@ -174,6 +174,7 @@ function createRuntimeEngine(options: RuntimeEngineOptions = {}) {
         startWorker: startAccountWorker,
         stopWorker: stopAccountWorker,
         restartWorker,
+        connectAccountAndWaitHandshake,
         // 手动停止 / 启动 / 重启要先撤掉「等待重登」，否则定时器到点会把账号拉回来。
         cancelPendingRelogin,
     });

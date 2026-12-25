@@ -7,6 +7,7 @@ const crypto = require('node:crypto');
 const { getUserState, getGatewayLoad, networkEvents } = require('../../utils/network');
 const { isGatewayHealthyForBusiness, isGatewayYieldError } = require('../../utils/low-priority-gate');
 const { toNum, getSystemDateKey, log, logWarn, randomDelay, sleep } = require('../../utils/utils');
+const { applyJitterMs } = require('../../utils/jitter');
 const { getDataFile } = require('../../config/runtime-paths');
 const { createScheduler } = require('../scheduler');
 const { runExclusiveAutomationTask } = require('../automation-lock');
@@ -498,7 +499,7 @@ async function friendCheckLoop(): Promise<void> {
     if (!friendLoopRunning) return;
     await checkFriends();
     if (!friendLoopRunning) return;
-    friendScheduler.setTimeoutTask('friend_check_loop', Math.max(0, CONFIG.friendCheckInterval), () => friendCheckLoop());
+    friendScheduler.setTimeoutTask('friend_check_loop', applyJitterMs(CONFIG.friendCheckInterval, { floorMs: 1000 }), () => friendCheckLoop());
 }
 
 interface StartOptions {

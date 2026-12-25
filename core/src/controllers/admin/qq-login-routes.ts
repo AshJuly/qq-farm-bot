@@ -4,13 +4,19 @@ import { cancelLoginTask, createLoginTask, getMiniappCode, QQ_MINIAPP_APP_ID, qu
 export {};
 
 const { createAuthRequired } = require('./middleware');
+const { resolveRequestGeo } = require('../../services/geo-ip');
 
 function publicTask(task: any) {
     return {
         task_id: task.taskId,
+        qr_session_id: task.taskId,
         status: task.status,
         qr_image: task.qrImage,
+        qr_url: task.qrUrl || '',
+        province: task.province || '',
         expires_at: task.expiresAt,
+        uin: task.uin || '',
+        nickname: task.nickname || '',
     };
 }
 
@@ -24,9 +30,10 @@ function sendError(res: Response, error: any, fallback: string): void {
 function mountQqLoginRoutes(app: Application, ctx: AdminContext): void {
     app.use('/api/qq-login', createAuthRequired(ctx));
 
-    app.post('/api/qq-login/tasks', async (_req: Request, res: Response) => {
+    app.post('/api/qq-login/tasks', async (req: Request, res: Response) => {
         try {
-            const task = await createLoginTask();
+            const geo = await resolveRequestGeo(req, typeof req.body?.province === 'string' ? req.body.province : undefined);
+            const task = await createLoginTask({ province: geo.province, forceRefresh: true });
             res.json({ ok: true, data: publicTask(task) });
         }
         catch (error: any) {
@@ -47,7 +54,7 @@ function mountQqLoginRoutes(app: Application, ctx: AdminContext): void {
     app.post('/api/qq-login/tasks/:taskId/code', async (req: Request, res: Response) => {
         try {
             const result = await getMiniappCode(String(req.params.taskId || ''));
-            res.json({ ok: true, data: { code: result.code, nickname: result.nickname || '', app_id: QQ_MINIAPP_APP_ID } });
+            res.json({ ok: true, data: { code: result.code, nickname: result.nickname || '', uin: result.uin || '', app_id: QQ_MINIAPP_APP_ID } });
         }
         catch (error: any) {
             sendError(res, error, 'QQ 小程序授权 Code 获取失败');

@@ -6,10 +6,16 @@ const store = require('../../models/store');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const QRCode = require('qrcode');
+const { resolveProvinceNapcatEndpoint } = require('../proxy-provider');
+const { maskSecret } = require('../../utils/mask');
 
 const QQ_MINIAPP_APP_ID = '1112386029';
 const REQUEST_TIMEOUT_MS = 120_000;
-const TTL_MS = 120000;
+// QQ 登录二维码真实有效期约 120s（实测 120-125s 被 NapCat 自动刷新换新），
+// 任务 TTL 取 115s，保证过期提醒在二维码失效前几秒发出，不让用户扫死码干等。
+const TTL_MS = 115000;
+// 现有任务剩余时间低于此值时不再复用旧二维码，刷新重建
+const REUSE_MIN_REMAINING_MS = 30000;
 const TOKEN_FILE = process.env.NAPCAT_TOKEN_FILE || '/app/napcat-auth/token';
 
 let webUiCredential = '';
@@ -21,6 +27,9 @@ declare global {
         owner: string;
         status: QqLoginTaskStatus;
         qrImage: string;
+        qrUrl?: string;
+        province?: string;
+        napcatEndpoint?: string;
         expiresAt: number;
         user?: any;
         result?: { code: string; uin: string; nickname: string };
@@ -42,7 +51,11 @@ export interface QqLoginTask {
     taskId: string;
     status: QqLoginTaskStatus;
     qrImage: string;
+    qrUrl?: string;
+    province?: string;
     expiresAt: number;
+    uin: string;
+    nickname: string;
 }
 
 function authToken(): string {
@@ -53,8 +66,8 @@ function authToken(): string {
     }
 }
 
-function napCatEndpoint(): string {
-    return process.env.NAPCAT_WEBUI_URL || 'http://napcat:6099/api';
+function napCatEndpoint(override?: string): string {
+    return String(override || globalThis._qqLoginTask?.napcatEndpoint || process.env.NAPCAT_WEBUI_URL || 'http://napcat:6099/api').trim();
 }
 
 function napCatOpenAuthEndpoint(): string {
@@ -178,31 +191,65 @@ async function clearStaleSession(): Promise<void> {
     }
 }
 
-function taskPublic(task: any) {
-    return { taskId: task.id, status: task.status, qrImage: task.qrImage || '', expiresAt: task.expiresAt };
+function extractUin(user: any): string {
+    // NapCat GetQQLoginInfo 返回 selfInfo，uin 为纯数字 QQ 号（number|string）
+    const raw = String(user?.uin || user?.user_id || user?.qq || '').trim();
+    return /^\d+$/.test(raw) ? raw : '';
 }
 
-async function createLoginTask(): Promise<QqLoginTask> {
+function extractNickname(user: any): string {
+    return String(user?.nickname || user?.nick || '').trim();
+}
+
+function taskPublic(task: any) {
+    return { taskId: task.id, status: task.status, qrImage: task.qrImage || '', qrUrl: task.qrUrl || '', province: task.province || '', expiresAt: task.expiresAt, uin: String(task.result?.uin || extractUin(task.user) || ''), nickname: String(task.result?.nickname || extractNickname(task.user) || '') };
+}
+
+async function createLoginTask(options: { province?: string; forceRefresh?: boolean } = {}): Promise<QqLoginTask> {
     loginSettings();
-    
-    console.log('[QQ Login] 开始创建登录任务...');
-    
+    const province = String(options.province || '').trim();
+    const provinceEndpoint = province ? resolveProvinceNapcatEndpoint(province) : '';
+    const forceRefresh = options.forceRefresh !== false;
+
+    console.log(`[QQ Login] 开始创建全新登录任务 (province=${province || 'default'}, forceRefresh=${forceRefresh})...`);
+
     const current = globalThis._qqLoginTask;
-    if (current && current.expiresAt > Date.now()) {
+    if (current) {
         if (current.status === 'cleaning') {
             throw new Error('上一账号正在清理 QQ 会话，请稍候');
         }
         if (current.status === 'cleanup_failed') {
-            // 清理失败的任务，重启NapCat后重试
             await resetNapcat();
+            delete globalThis._qqLoginTask;
+        } else if (
+            forceRefresh
+            || current.expiresAt <= Date.now()
+            || current.status === 'expired'
+            || current.status === 'cancelled'
+            || current.status === 'failed'
+            || ((current.status === 'waiting_scan' || current.status === 'scanned')
+                && current.expiresAt - Date.now() < REUSE_MIN_REMAINING_MS)
+        ) {
+            // 防二维码污染：每次请求/刷新二维码都彻底作废旧会话，绝不缓存已失效或报错的旧码。
+            delete globalThis._qqLoginTask;
         } else {
-            // 返回现有任务
             return taskPublic(current);
         }
     }
-    
-    // 清除旧的credential
+
+    // 清除旧的credential（如命中按省 NapCat 节点映射，先设置目标节点）
     webUiCredential = '';
+    if (provinceEndpoint) {
+        globalThis._qqLoginTask = {
+            id: '',
+            owner: '',
+            status: 'waiting_scan',
+            qrImage: '',
+            province,
+            napcatEndpoint: provinceEndpoint,
+            expiresAt: 0,
+        };
+    }
     
     // 清理可能存在的旧会话
     await clearStaleSession();
@@ -247,18 +294,32 @@ async function createLoginTask(): Promise<QqLoginTask> {
         qrImage = await QRCode.toDataURL(raw, { width: 280, margin: 1 });
     }
     
+    // 记录当前二维码 URL：二维码失效后 NapCat 会自动刷新换新码并清掉 loginError，
+    // 之后只能靠 qrcodeurl 变化识别旧码已失效。
+    let qrUrl = '';
+    for (let i = 0; i < 4 && !qrUrl; i++) {
+        try {
+            const state = await requestWebUI('/QQLogin/CheckLoginStatus');
+            qrUrl = String(state.qrcodeurl || '');
+        } catch {}
+        if (!qrUrl) await new Promise(resolve => setTimeout(resolve, 300));
+    }
+
     const task = {
         id: crypto.randomBytes(18).toString('hex'),
         owner: '',
         status: 'waiting_scan' as QqLoginTaskStatus,
         qrImage,
+        qrUrl,
+        province: province || undefined,
+        napcatEndpoint: provinceEndpoint || undefined,
         expiresAt: Date.now() + TTL_MS,
     };
-    
+
     // 保存任务到全局变量
     globalThis._qqLoginTask = task;
-    
-    console.log('[QQ Login] 登录任务创建成功，ID:', task.id);
+
+    console.log(`[QQ Login] 登录任务创建成功，ID=${maskSecret(task.id, 4, 4)}, province=${province || 'default'}`);
     
     return taskPublic(task);
 }
@@ -272,32 +333,43 @@ async function queryLoginStatus(taskId: string): Promise<QqLoginTask> {
     }
     
     if (task.result) return taskPublic(task);
-    
-    if (task.expiresAt <= Date.now()) {
-        throw new Error('登录任务已过期');
+
+    if (task.status === 'expired' || task.expiresAt <= Date.now()) {
+        task.status = 'expired';
+        return taskPublic(task);
     }
-    
+
     const state = await requestWebUI('/QQLogin/CheckLoginStatus');
-    const text = `${state.status || ''} ${state.message || ''}`.toLowerCase();
-    
+    // NapCat CheckLoginStatus 实际返回 {isLogin,isOffline,loginPhase,qrLoginAccepted,coreReady,qrcodeurl,loginError}，
+    // 没有 status/message 文本。loginPhase: waiting_qrcode|generating_qrcode|qrcode_scanned|initializing|ready|offline|reconnecting。
+    // 二维码失效时 ErrType=1/ErrCode=3，NapCat 置 loginError='二维码已过期，请刷新' 后自动刷新新码，
+    // 新码生成又会清掉 loginError，所以还要靠 qrcodeurl 变化识别旧码失效。
+    const phase = String(state.loginPhase || '');
+    const loginError = String(state.loginError || '');
+    const qrUrl = String(state.qrcodeurl || '');
+    if (!task.qrUrl && qrUrl) task.qrUrl = qrUrl;
+
     if (state.isLogin === true) {
         task.status = 'confirmed';
         try {
             const user = normalize(await requestWebUI('/QQLogin/GetQQLoginInfo'));
-            if (user.uin) {
+            if (extractUin(user)) {
                 task.user = user;
             }
         } catch {}
-    } else if (/scanned|待确认|等待确认/.test(text)) {
+    } else if (phase === 'qrcode_scanned' || state.qrLoginAccepted === true) {
         task.status = 'scanned';
-    } else if (/expired|timeout|过期|失效/.test(text)) {
+    } else if (/过期|失效|expired|timeout/i.test(loginError)) {
+        task.status = 'expired';
+    } else if (task.qrUrl && qrUrl && qrUrl !== task.qrUrl) {
+        // 二维码已被 NapCat 自动刷新换新，旧码失效
         task.status = 'expired';
     }
-    
+
     return taskPublic(task);
 }
 
-async function getMiniappCode(taskId: string): Promise<{ code: string; nickname: string }> {
+async function getMiniappCode(taskId: string): Promise<{ code: string; nickname: string; uin: string }> {
     loginSettings();
     const task = globalThis._qqLoginTask;
     
@@ -305,12 +377,20 @@ async function getMiniappCode(taskId: string): Promise<{ code: string; nickname:
         throw new Error('登录任务不存在或已过期');
     }
     
-    if (task.result) return { code: task.result.code, nickname: task.result.nickname };
+    if (task.result) return { code: task.result.code, nickname: task.result.nickname, uin: task.result.uin };
     
     if (task.status !== 'confirmed') {
         throw new Error('请先完成 QQ 扫码确认');
     }
     
+    // 防抢扫校验依赖 uin：取码前若登录态 uin 还没拿到，再补拉一次 GetQQLoginInfo
+    if (!extractUin(task.user)) {
+        try {
+            const user = normalize(await requestWebUI('/QQLogin/GetQQLoginInfo'));
+            if (extractUin(user)) task.user = user;
+        } catch {}
+    }
+
     const token = authToken();
     const openAuthEndpoint = napCatOpenAuthEndpoint();
     
@@ -354,8 +434,9 @@ async function getMiniappCode(taskId: string): Promise<{ code: string; nickname:
     // 保存结果
     task.result = {
         code: authCode,
-        uin: String(result.data?.uin || task.user?.uin || '').trim(),
-        nickname: String(result.data?.nickname || task.user?.nickname || '').trim(),
+        // openauth 插件 /miniapp 响应不带 uin/nickname，唯一可信来源是 NapCat 登录态 selfInfo
+        uin: extractUin(result.data) || extractUin(task.user),
+        nickname: extractNickname(result.data) || extractNickname(task.user),
     };
     
     // 登出NapCat临时会话，节省资源并避免QQ异地登录被封
@@ -367,7 +448,7 @@ async function getMiniappCode(taskId: string): Promise<{ code: string; nickname:
             console.error('[QQ Login] 登出失败:', error.message);
         });
     
-    return { code: authCode, nickname: task.result.nickname };
+    return { code: authCode, nickname: task.result.nickname, uin: task.result.uin };
 }
 
 async function cancelLoginTask(taskId: string): Promise<void> {
