@@ -1,0 +1,76 @@
+# Dependencies
+node_modules/
+bun.lock
+
+# Build output
+# 源码分支不跟踪构建产物：能构建的机器执行 node tools/publish-dist.cjs 全量构建后
+# 发布到独立的 dist 分支（单 commit）；部署机/低内存机器用 node tools/pull-dist.cjs
+# 或 start.sh --prebuilt / QQ_FARM_PREBUILT=1 update.sh 从 dist 分支同步产物。
+core/dist/
+web/dist/
+core/client.js
+
+# Runtime data (contains user credentials and logs)
+core/data/
+
+# Debug/test scripts
+core/scripts/
+
+# Local captures, Spine source/renderer, and browser review artifacts
+/output/
+/.playwright-cli/
+
+# Build analysis
+web/stats.html
+
+# Logs
+*.log
+
+# Runtime process state
+*.pid
+*.pid.lock
+
+# Misc
+core/share.txt
+Update.log
+*.tgz
+*.tsbuildinfo
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test/coverage
+**/test/
+**/tests/
+!core/tests/
+!core/tests/*.test.js
+!web/tests/
+!web/tests/*.test.mjs
+coverage/
+.nyc_output/
+
+# Cleanup script (self-deleting)
+cleanup.bat
+
+# Local protocol captures and generated runtime analysis
+protocol-captures/
+/docs/performance-analysis/
+
+/runtime/
+/releases/
+/packages/*/dist/
+.turbo/
+
+# 作物阶段贴图：2026-12-05 起量化压缩到 256 色后随仓库分发（9.1MB → 7.9MB），
+# 否则部署服务器没有图，农场页只能显示一张种子图，看不到生长阶段。
+# 原始 RGBA 版留在 tools/img/plant_images_orig（已忽略），需要时用于重新生成。
+
+# 本地素材包与工作区数据（体积大，不入库）
+/tools/img/
+/tools/json/
+/.workbuddy/
