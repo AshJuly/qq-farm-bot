@@ -25,8 +25,16 @@
 - **禁止放行原 WS 抓码请求**：拦截到 `code` 后必须阻断原连接，防止官方客户端抢先消费。
 - **全链路敏感信息脱敏**：日志绝不明文打印完整 `upload_token`、`code` 或代理鉴权信息。
 
-## 致谢与集成的开源项目
-- [muyuewang/qq-farm-bot-li](https://github.com/muyuewang/qq-farm-bot-li)：服务端核心底座
+## 致谢与贡献者
+
+### 上游核心仓库与本次同步贡献者
+- 核心底座：[muyuewang/qq-farm-bot-li](https://github.com/muyuewang/qq-farm-bot-li)（已同步至 `83a85f0`）
+- 本次上游功能同步贡献者（`0c753ba..83a85f0`）：
+  - [@muyuewang](https://github.com/muyuewang)：雪乡围炉活动（祈愿/兑换/有福同享/好友分享码）、密友 4 级帮收帮种、智能催熟批量提交、旧版藏品状态修复
+  - [@huashang21](https://github.com/huashang21)（PR #56）：农场「同气连枝礼包」与牧场「闪耀礼包」每日自动开箱
+- 上游仓库主要历史贡献者：[@muyuewang](https://github.com/muyuewang)、[@liyangpengs](https://github.com/liyangpengs)、[@ccpopy](https://github.com/ccpopy)、[@huashang21](https://github.com/huashang21)、[@fu-zc23](https://github.com/fu-zc23)、[@k1ngbanana](https://github.com/k1ngbanana)、[@iBreaker](https://github.com/iBreaker)、[@HT-ZH](https://github.com/HT-ZH)、[@Iparuochen](https://github.com/Iparuochen) 等。
+
+### 集成与参考的开源项目
 - [cloudflare/cloudflared](https://github.com/cloudflare/cloudflared)：公网 HTTPS 最小化路由隧道（仅暴露接码与脚本下载路径）
 - [tailscale/tailscale](https://github.com/tailscale/tailscale)：可选容器级出口隔离（`docker-compose.override.example.yml`）
 - [wanghongenpin/proxypin](https://github.com/wanghongenpin/proxypin)：抓包脚本适配参考

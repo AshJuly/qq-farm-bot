@@ -39,6 +39,7 @@ const {
     getBagItems,
     openFertilizerGiftPacksSilently,
     openCharitySettlementGiftPacksSilently,
+    openCompanionGiftPacksSilently,
 } = require('../services/warehouse');
 const { checkAndClaimDogSkillGifts } = require('../services/dog-skill-gifts');
 const { isGatewayHealthyForBusiness, isGatewayIdleForLowPriority, nextBusinessBackoffMs } = require('../utils/low-priority-gate');
@@ -461,6 +462,7 @@ async function runFarmTick(auto: any): Promise<void> {
             if (auto.task) await checkAndClaimTasks();
             if (auto.email !== false) await openCharitySettlementGiftPacksSilently();
             if (auto.fertilizer_gift) await openFertilizerGiftPacksSilently();
+            if (auto.open_companion_gift) await openCompanionGiftPacksSilently();
         });
     } catch {
         // ignore
@@ -1274,6 +1276,7 @@ const READ_ONLY_PANEL_METHODS: ReadonlySet<string> = new Set([
     'getCurrentWeatherActivity',
     'getCurrentQingMeiActivity',
     'getCurrentYishuHuanfuActivity',
+    'getWinterWishActivity',
     'getPetDiary',
     'getPetDiaryRecords',
     'getPetDiaryFriend',
@@ -1602,6 +1605,15 @@ async function handleApiCall(msg: any): Promise<void> {
                     break;
                 case 'getCurrentYishuHuanfuActivity':
                     result = await require('../services/activity-center').getCurrentYishuHuanfuActivity();
+                    break;
+                case 'getWinterWishActivity':
+                    result = await require('../services/activity-center').getWinterWishActivity();
+                    break;
+                case 'drawWinterWish':
+                    result = await require('../services/activity-center').drawWinterWish(args[0]);
+                    break;
+                case 'exchangeWinterWishGoods':
+                    result = await require('../services/activity-center').exchangeWinterWishGoods(args[0], args[1]);
                     break;
                 case 'queryYishuHuanfuCatalog':
                     result = await require('../services/activity-center').queryYishuHuanfuCatalog();
